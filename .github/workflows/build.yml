@@ -9,67 +9,59 @@ on:
 
 jobs:
   # ============================================================
-  # Job 1: CLI 版本 - 基于 manylinux2014 (CentOS 7, glibc 2.17)
-  # 兼容绝大多数 Linux 发行版，适合无桌面环境的服务器
+  # CLI 版本 - manylinux2014 容器内构建，宿主机做 checkout+upload
+  # 这样可以避开 Node 24 在旧容器内无法运行的问题
   # ============================================================
   build-cli:
     name: CLI (manylinux2014, glibc 2.17)
     runs-on: ubuntu-latest
-    container:
-      image: quay.io/pypa/manylinux2014_x86_64
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install Python & PyInstaller
+      - name: Build in manylinux2014 container
         run: |
-          PYTHON=/opt/python/cp39-cp39/bin/python3
-          $PYTHON --version
-          $PYTHON -m pip install --upgrade pip
-          $PYTHON -m pip install pyinstaller
-          # 只装 merge.py 实际需要的依赖
-          $PYTHON -m pip install psycopg2-binary pyyaml requests
+          docker run --rm \
+            -v "${{ github.workspace }}:/workspace" \
+            -w /workspace \
+            quay.io/pypa/manylinux2014_x86_64 \
+            bash -c "
+              PYTHON=/opt/python/cp39-cp39/bin/python3
+              \$PYTHON --version
+              \$PYTHON -m pip install --upgrade pip
+              \$PYTHON -m pip install pyinstaller
+              \$PYTHON -m pip install psycopg2-binary pyyaml requests
 
-      - name: Verify imports
-        run: |
-          /opt/python/cp39-cp39/bin/python3 -c "
-          import psycopg2, psycopg2.extras, psycopg2.sql
-          import yaml, requests, fcntl, signal, threading
-          import urllib.request, urllib.parse
-          print('All imports OK')
-          "
+              \$PYTHON -m PyInstaller \
+                --onefile \
+                --console \
+                --name PGworkMerge \
+                --add-data config.yaml:. \
+                --hidden-import psycopg2 \
+                --hidden-import psycopg2.extras \
+                --hidden-import psycopg2._psycopg \
+                --hidden-import psycopg2.sql \
+                --hidden-import yaml \
+                --hidden-import requests \
+                --hidden-import urllib.request \
+                --hidden-import urllib.parse \
+                --hidden-import signal \
+                --hidden-import threading \
+                --hidden-import fcntl \
+                --hidden-import pickle \
+                --hidden-import hashlib \
+                --hidden-import tempfile \
+                --hidden-import io \
+                --clean \
+                --strip \
+                merge.py
 
-      - name: Build with PyInstaller
-        run: |
-          PYTHON=/opt/python/cp39-cp39/bin/python3
+              ls -lh dist/PGworkMerge
+            "
 
-          # 直接用 merge.py 作为入口（它有 __name__ == '__main__' → main()）
-          $PYTHON -m PyInstaller \
-            --onefile \
-            --console \
-            --name "PGworkMerge" \
-            --add-data "config.yaml:." \
-            --hidden-import psycopg2 \
-            --hidden-import psycopg2.extras \
-            --hidden-import psycopg2._psycopg \
-            --hidden-import psycopg2.sql \
-            --hidden-import yaml \
-            --hidden-import requests \
-            --hidden-import urllib.request \
-            --hidden-import urllib.parse \
-            --hidden-import signal \
-            --hidden-import threading \
-            --hidden-import fcntl \
-            --hidden-import pickle \
-            --hidden-import hashlib \
-            --hidden-import tempfile \
-            --hidden-import io \
-            --clean \
-            --strip \
-            merge.py
-
-          ls -lh dist/PGworkMerge
+      - name: Verify binary exists
+        run: ls -lh dist/PGworkMerge
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -80,8 +72,7 @@ jobs:
           retention-days: 90
 
   # ============================================================
-  # Job 2: GUI 版本 - Ubuntu 22.04 原生环境
-  # 需要桌面环境（X11/Wayland），glibc 2.35+
+  # GUI 版本 - Ubuntu 22.04，直接跑不需要 Docker 容器
   # ============================================================
   build-gui:
     name: GUI (Ubuntu 22.04, glibc 2.35)
