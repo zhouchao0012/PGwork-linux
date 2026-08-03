@@ -25,19 +25,17 @@ jobs:
 
       - name: Install Python & system deps
         run: |
-          # manylinux2014 自带 Python，但需要安装 tkinter 依赖
           /opt/python/cp39-cp39/bin/python3 --version
 
-          # 由于 manylinux 的 Python 没有 tkinter（GUI），
-          # 我们直接用 pip 安装依赖并构建 CLI 版本
+          # CLI 构建只装 merge.py 实际需要的依赖，不装 customtkinter（需要 X11/tk）
           /opt/python/cp39-cp39/bin/python3 -m pip install --upgrade pip
           /opt/python/cp39-cp39/bin/python3 -m pip install pyinstaller
-          /opt/python/cp39-cp39/bin/python3 -m pip install psycopg2-binary pyyaml requests customtkinter
+          /opt/python/cp39-cp39/bin/python3 -m pip install psycopg2-binary pyyaml requests
 
       - name: Verify deps
         run: |
           /opt/python/cp39-cp39/bin/python3 -c "
-          import psycopg2, customtkinter, yaml, requests
+          import psycopg2, yaml, requests
           print('All imports OK')
           "
 
@@ -130,7 +128,6 @@ jobs:
       - name: Install Python deps
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install pyinstaller
           python3 -m pip install -r requirements.txt
 
       - name: Build GUI binary
