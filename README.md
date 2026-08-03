@@ -67,7 +67,7 @@ vim config.yaml    # 填入真实数据库连接信息
 ./PGworkMerge --once
 ```
 
-### 方式二：源码运行（需要 Python 3.9+）
+### 方式二：源码运行（需要 Python 3.9 及以上，推荐 3.11）
 
 ```bash
 git clone https://github.com/zhouchao0012/PGwork-linux.git
@@ -473,7 +473,7 @@ chmod +x build.sh && ./build.sh
 
 | 组件        | 要求                        |
 | ----------- | --------------------------- |
-| **Python**  | 3.9+（源码运行方式）        |
+| **Python**  | 3.9 及以上（推荐 3.11）|
 | **PostgreSQL** | 9.6+（源库和目标库）    |
 | **操作系统** | Linux x86_64，glibc ≥ 2.31 |
 | **网络**    | 能访问所有源库和目标库      |
