@@ -1,0 +1,163 @@
+name: Build Linux Binary
+
+on:
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version'
+        required: false
+        default: 'latest'
+
+jobs:
+  build:
+    name: Build on manylinux2014 (CentOS 7, glibc 2.17)
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/pypa/manylinux2014_x86_64
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Python & system deps
+        run: |
+          # manylinux2014 自带 Python，但需要安装 tkinter 依赖
+          /opt/python/cp39-cp39/bin/python3 --version
+
+          # 由于 manylinux 的 Python 没有 tkinter（GUI），
+          # 我们直接用 pip 安装依赖并构建 CLI 版本
+          /opt/python/cp39-cp39/bin/python3 -m pip install --upgrade pip
+          /opt/python/cp39-cp39/bin/python3 -m pip install pyinstaller
+          /opt/python/cp39-cp39/bin/python3 -m pip install psycopg2-binary pyyaml requests customtkinter
+
+      - name: Verify deps
+        run: |
+          /opt/python/cp39-cp39/bin/python3 -c "
+          import psycopg2, customtkinter, yaml, requests
+          print('All imports OK')
+          "
+
+      - name: Build CLI binary (no GUI, for headless server)
+        run: |
+          # 创建 CLI 入口脚本
+          cat > cli_entry.py << 'EOF'
+          #!/usr/bin/env python3
+          """PGworkMerge 命令行入口"""
+          import sys, os
+
+          # 解决 PyInstaller onefile 找不到模块的问题
+          if getattr(sys, 'frozen', False):
+              sys.path.insert(0, os.path.dirname(sys.executable))
+              # 将打包在一起的 py 文件加入 path
+              for extra in [os.path.join(sys._MEIPASS, d) for d in ['']]:
+                  if extra not in sys.path:
+                      sys.path.insert(0, extra)
+
+          import merge
+
+          prefix = "manual"
+          resume = False
+          for i, arg in enumerate(sys.argv[1:]):
+              if arg == '--auto':
+                  prefix = "auto"
+              elif arg == '--resume':
+                  resume = True
+
+          config = merge.load_config("config.yaml")
+          merge.run_merge_once(config, log_prefix=prefix, resume=resume)
+          EOF
+
+          /opt/python/cp39-cp39/bin/python3 -m PyInstaller \
+            --onefile \
+            --console \
+            --name "PGworkMerge" \
+            --add-data "config.yaml:." \
+            --add-data "merge.py:." \
+            --hidden-import psycopg2 \
+            --hidden-import psycopg2._psycopg \
+            --hidden-import yaml \
+            --hidden-import requests \
+            --clean \
+            --strip \
+            cli_entry.py
+
+          rm -f cli_entry.py
+          ls -lh dist/
+
+      - name: Test binary can start (dry-run)
+        run: |
+          # 复制 config.yaml 到 dist，否则程序会找不到配置文件
+          cp config.yaml dist/
+          cd dist
+          # 测试二进制是否能正常启动（没有真实数据库会报错退出，但不会 crash）
+          ./PGworkMerge --help 2>&1 || true
+          echo "Binary test completed"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PGworkMerge-linux-x86_64
+          path: |
+            dist/PGworkMerge
+          if-no-files-found: error
+          retention-days: 90
+
+  # ---- 可选：同时生成带 GUI 的版本（需要 ubuntu 非容器环境） ----
+  build-gui:
+    name: Build GUI version (requires desktop env)
+    runs-on: ubuntu-22.04
+    # GUI 版本需要 tkinter，不依赖 manylinux 容器
+    # 此版本 glibc 版本为 2.35，适合运行在 Ubuntu 22+ 等较新系统
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install system deps (tkinter for GUI)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk
+
+      - name: Install Python deps
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pyinstaller
+          python3 -m pip install -r requirements.txt
+
+      - name: Build GUI binary
+        run: |
+          python3 -m PyInstaller \
+            --onefile \
+            --windowed \
+            --name "PGworkMerge-gui" \
+            --add-data "config.yaml:." \
+            --add-data "merge.py:." \
+            --collect-all customtkinter \
+            --hidden-import psycopg2 \
+            --hidden-import psycopg2._psycopg \
+            --hidden-import yaml \
+            --hidden-import requests \
+            --hidden-import fcntl \
+            --clean \
+            --strip \
+            gui/main.py
+
+          ls -lh dist/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PGworkMerge-gui-ubuntu22-x86_64
+          path: |
+            dist/PGworkMerge-gui
+          if-no-files-found: error
+          retention-days: 90

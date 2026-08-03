@@ -1,0 +1,31 @@
+# ============================================================
+# PGwork - PostgreSQL 数据库合并管理平台 依赖清单
+# ============================================================
+# Python 版本要求: >= 3.11
+# 安装命令: pip install -r requirements.txt
+# ============================================================
+
+# --- 运行时依赖（部署 exe 后无需安装） ---
+# psycopg2 / psycopg2.extras  → PostgreSQL 数据库驱动
+psycopg2-binary>=2.9.0
+
+# yaml                         → YAML 配置文件解析
+PyYAML>=6.0
+
+# customtkinter                → 暗色主题桌面 GUI 框架
+customtkinter>=5.2.0
+
+# --- 打包依赖（仅开发/打包 exe 时需要） ---
+# pyinstaller                  → 将 Python 项目打包为单文件 exe
+pyinstaller>=6.0
+
+# ============================================================
+# 标准库（无需安装，Python 自带）
+# ============================================================
+# os, sys, re, time, logging, signal, json
+# abc (ABC, abstractmethod)
+# datetime
+# urllib (request, error, parse)
+# threading, subprocess
+# tkinter (含 tkinter.messagebox)
+# ============================================================
