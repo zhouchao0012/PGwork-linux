@@ -92,7 +92,7 @@ jobs:
       - name: Install Python deps
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install -r requirements.txt
+          python3 -m pip install psycopg2-binary pyyaml requests pyinstaller customtkinter
 
       - name: Build with PyInstaller
         run: |
