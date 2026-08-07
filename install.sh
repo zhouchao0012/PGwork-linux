@@ -3,6 +3,8 @@
 # PGworkMerge Linux 安装脚本
 # ============================================================
 # 自动安装 Python 依赖和系统组件
+# 默认按无头服务器模式安装（不含 GUI）
+# 如需 GUI，加参数: ./install.sh --gui
 # ============================================================
 # 支持: Ubuntu/Debian, CentOS/RHEL/Fedora, Arch Linux
 # ============================================================
@@ -12,8 +14,18 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+WITH_GUI=false
+if [ "$1" = "--gui" ]; then
+    WITH_GUI=true
+fi
+
 echo "========================================"
 echo "  PGworkMerge Linux 安装脚本"
+if [ "$WITH_GUI" = true ]; then
+    echo "  模式: 含 GUI 界面"
+else
+    echo "  模式: 无头服务器（无 GUI）"
+fi
 echo "========================================"
 echo ""
 
@@ -40,13 +52,25 @@ else
     case "$OS" in
         ubuntu|debian)
             sudo apt-get update
-            sudo apt-get install -y python3 python3-pip python3-tk
+            if [ "$WITH_GUI" = true ]; then
+                sudo apt-get install -y python3 python3-pip python3-tk
+            else
+                sudo apt-get install -y python3 python3-pip
+            fi
             ;;
         centos|rhel|fedora|rocky|almalinux)
-            sudo yum install -y python3 python3-pip python3-tkinter
+            if [ "$WITH_GUI" = true ]; then
+                sudo yum install -y python3 python3-pip python3-tkinter
+            else
+                sudo yum install -y python3 python3-pip
+            fi
             ;;
         arch|manjaro)
-            sudo pacman -S --noconfirm python python-pip tk
+            if [ "$WITH_GUI" = true ]; then
+                sudo pacman -S --noconfirm python python-pip tk
+            else
+                sudo pacman -S --noconfirm python python-pip
+            fi
             ;;
         *)
             echo "不支持的操作系统: $OS"
@@ -65,16 +89,31 @@ echo ""
 echo "检查系统依赖..."
 case "$OS" in
     ubuntu|debian)
-        echo "安装 libpq-dev (PostgreSQL 客户端库)..."
-        sudo apt-get install -y libpq-dev python3-tk 2>/dev/null || true
+        if [ "$WITH_GUI" = true ]; then
+            echo "安装 libpq-dev, python3-tk..."
+            sudo apt-get install -y libpq-dev python3-tk 2>/dev/null || true
+        else
+            echo "安装 libpq-dev (PostgreSQL 客户端库)..."
+            sudo apt-get install -y libpq-dev 2>/dev/null || true
+        fi
         ;;
     centos|rhel|fedora|rocky|almalinux)
-        echo "安装 postgresql-devel 和 tkinter..."
-        sudo yum install -y postgresql-devel python3-tkinter 2>/dev/null || true
+        if [ "$WITH_GUI" = true ]; then
+            echo "安装 postgresql-devel, python3-tkinter..."
+            sudo yum install -y postgresql-devel python3-tkinter 2>/dev/null || true
+        else
+            echo "安装 postgresql-devel (PostgreSQL 客户端库)..."
+            sudo yum install -y postgresql-devel 2>/dev/null || true
+        fi
         ;;
     arch|manjaro)
-        echo "安装 postgresql-libs 和 tk..."
-        sudo pacman -S --noconfirm postgresql-libs tk 2>/dev/null || true
+        if [ "$WITH_GUI" = true ]; then
+            echo "安装 postgresql-libs, tk..."
+            sudo pacman -S --noconfirm postgresql-libs tk 2>/dev/null || true
+        else
+            echo "安装 postgresql-libs (PostgreSQL 客户端库)..."
+            sudo pacman -S --noconfirm postgresql-libs 2>/dev/null || true
+        fi
         ;;
 esac
 echo ""
@@ -83,12 +122,16 @@ echo ""
 echo "安装 Python 依赖..."
 $PYTHON -m pip install --upgrade pip
 
-# 按顺序安装依赖
 echo "安装 psycopg2-binary..."
 $PYTHON -m pip install psycopg2-binary
 
-echo "安装 customtkinter..."
-$PYTHON -m pip install customtkinter
+if [ "$WITH_GUI" = true ]; then
+    echo "安装 customtkinter..."
+    $PYTHON -m pip install customtkinter 2>/dev/null || {
+        echo "  [警告] customtkinter 安装失败，GUI 模式将不可用"
+        echo "  CLI/定时合并模式不受影响"
+    }
+fi
 
 echo "安装 PyYAML..."
 $PYTHON -m pip install pyyaml
@@ -104,17 +147,25 @@ echo "  验证安装..."
 echo "========================================"
 echo ""
 
+# 核心依赖（始终需要）
 MISSING=$($PYTHON -c "
 import importlib.util
-deps = ['psycopg2', 'customtkinter', 'yaml', 'requests']
+required = ['psycopg2', 'yaml', 'requests']
 ok = True
-for dep in deps:
+for dep in required:
     spec = importlib.util.find_spec(dep)
     if spec is None:
         print(f'  [MISSING] {dep}')
         ok = False
     else:
         print(f'  [OK]      {dep}')
+# GUI 依赖（可选）
+gui_dep = importlib.util.find_spec('customtkinter')
+if gui_dep is None:
+    print(f'  [SKIP]    customtkinter (GUI 不可用)')
+else:
+    print(f'  [OK]      customtkinter')
+
 if not ok:
     exit(1)
 " 2>&1)
@@ -123,7 +174,7 @@ echo "$MISSING"
 echo ""
 
 if echo "$MISSING" | grep -q "MISSING"; then
-    echo "部分依赖安装失败，请检查网络连接后重试"
+    echo "部分核心依赖安装失败，请检查网络连接后重试"
     exit 1
 else
     echo "========================================"
@@ -131,12 +182,13 @@ else
     echo "========================================"
     echo ""
     echo "使用方法:"
-    echo "  GUI 模式:      ./start.sh"
-    echo "  命令行合并:     ./start.sh merge"
-    echo "  定时合并:       ./start.sh schedule"
-    echo "  数据库监控:     ./start.sh monitor"
-    echo "  查看帮助:       ./start.sh help"
+    echo "  定时合并（推荐）:  ./start.sh"
+    echo "  一次性合并:        ./start.sh cli"
+    echo "  数据库监控:        ./start.sh monitor"
     echo ""
+    if [ "$WITH_GUI" = false ]; then
+        echo "如需 GUI 模式:  ./install.sh --gui"
+    fi
     echo "首次使用请先修改 config.yaml 配置文件中的数据库连接信息"
     echo ""
 fi

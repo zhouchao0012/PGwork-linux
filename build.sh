@@ -4,6 +4,10 @@
 # ============================================================
 # 将项目打包为独立可执行文件，目标服务器无需安装 Python 环境
 #
+# 用法:
+#   ./build.sh         打包 CLI 版本（推荐，适用于无头服务器）
+#   ./build.sh --gui   同时打包 CLI 和 GUI 版本（需要 customtkinter）
+#
 # 重要提示：
 #   - 必须在与目标服务器相同或更旧版本的 Linux 上构建
 #   - 打包机器的 glibc 版本必须 <= 目标服务器
@@ -12,11 +16,21 @@
 
 set -e
 
+WITH_GUI=false
+if [ "$1" = "--gui" ]; then
+    WITH_GUI=true
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 echo "========================================"
 echo "  PGworkMerge Linux 打包构建"
+if [ "$WITH_GUI" = true ]; then
+    echo "  模式: CLI + GUI"
+else
+    echo "  模式: CLI（无头服务器）"
+fi
 echo "========================================"
 echo ""
 
@@ -34,47 +48,37 @@ echo "Python: $($PYTHON --version)"
 echo ""
 
 # ---------- 安装 PyInstaller ----------
-echo "[1/3] 安装 PyInstaller..."
+echo "[1/4] 安装 PyInstaller..."
 $PYTHON -m pip install pyinstaller --quiet
 echo "  PyInstaller $($PYTHON -c 'import PyInstaller; print(PyInstaller.__version__)')"
 echo ""
 
-# ---------- 安装依赖 ----------
-echo "[2/3] 安装项目依赖..."
-$PYTHON -m pip install -r requirements.txt --quiet
-echo "  依赖安装完成"
+# ---------- 安装核心依赖 ----------
+echo "[2/4] 安装核心依赖..."
+$PYTHON -m pip install psycopg2-binary pyyaml requests --quiet
+echo "  核心依赖安装完成"
+echo ""
+
+# ---------- GUI 依赖（可选） ----------
+if [ "$WITH_GUI" = true ]; then
+    echo "  [可选] 安装 GUI 依赖..."
+    $PYTHON -m pip install customtkinter --quiet 2>/dev/null || {
+        echo "  [跳过] customtkinter 安装失败，将只打包 CLI 版本"
+        WITH_GUI=false
+    }
+fi
 echo ""
 
 # ---------- 清理旧构建 ----------
-echo "[3/3] 开始打包..."
+echo "[3/4] 清理旧构建..."
 rm -rf build dist __pycache__ gui/__pycache__ .app.lock
-rm -f *.spec
-
-# ---------- GUI 可执行文件（包含图形界面） ----------
-echo ""
-echo "  打包 GUI 版本: PGworkMerge..."
-
-$PYTHON -m PyInstaller \
-    --onefile \
-    --windowed \
-    --name "PGworkMerge" \
-    --add-data "config.yaml:." \
-    --add-data "merge.py:." \
-    --collect-all customtkinter \
-    --hidden-import psycopg2 \
-    --hidden-import yaml \
-    --hidden-import requests \
-    --hidden-import fcntl \
-    --clean \
-    gui/main.py
-
-echo "  GUI 版本打包完成: dist/PGworkMerge"
+rm -f *.spec cli_entry.py
+echo "  清理完成"
 echo ""
 
-# ---------- CLI 可执行文件（命令行后台模式） ----------
-echo "  打包 CLI 版本: PGworkMerge-cli..."
+# ---------- 打包 CLI 版本 ----------
+echo "[4/4] 打包 CLI 版本..."
 
-# 创建一个简单的 CLI 入口
 cat > cli_entry.py << 'PYEOF'
 #!/usr/bin/env python3
 """命令行合并入口"""
@@ -104,6 +108,26 @@ rm -f cli_entry.py
 echo "  CLI 版本打包完成: dist/PGworkMerge-cli"
 echo ""
 
+# ---------- 打包 GUI 版本（可选） ----------
+if [ "$WITH_GUI" = true ]; then
+    echo "  打包 GUI 版本..."
+    $PYTHON -m PyInstaller \
+        --onefile \
+        --windowed \
+        --name "PGworkMerge" \
+        --add-data "config.yaml:." \
+        --add-data "merge.py:." \
+        --collect-all customtkinter \
+        --hidden-import psycopg2 \
+        --hidden-import yaml \
+        --hidden-import requests \
+        --hidden-import fcntl \
+        --clean \
+        gui/main.py
+    echo "  GUI 版本打包完成: dist/PGworkMerge"
+    echo ""
+fi
+
 # ---------- 清理 ----------
 rm -rf build __pycache__ gui/__pycache__ *.spec cli_entry.py 2>/dev/null || true
 
@@ -116,13 +140,13 @@ echo "生成的文件:"
 ls -lh dist/
 echo ""
 echo "部署方法:"
-echo "  1. 将 dist/PGworkMerge 复制到目标 Linux 服务器"
-echo "  2. chmod +x PGworkMerge"
+echo "  1. 将 dist/PGworkMerge-cli 复制到目标 Linux 服务器"
+echo "  2. chmod +x PGworkMerge-cli"
 echo "  3. 在同目录下放置 config.yaml 配置文件"
-echo "  4. 运行: ./PGworkMerge"
+echo "  4. 运行: ./PGworkMerge-cli"
 echo ""
 echo "注意事项:"
 echo "  - 打包机器的 glibc 版本必须 <= 目标服务器"
 echo "  - 如需跨发行版兼容，建议在 CentOS 7 或 Ubuntu 18.04 上构建"
-echo "  - CLI 版本适用于无桌面环境的服务器"
+echo "  - 如同时需要 GUI，运行: ./build.sh --gui"
 echo ""
