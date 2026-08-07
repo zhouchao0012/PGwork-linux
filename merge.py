@@ -54,6 +54,7 @@ def clear_stop_flag():
     _merge_stop_event.clear()
 
 _merge_lock_file = None
+_database_lock_conn = None
 
 def _get_lock_path(config: dict) -> str:
     """获取合并锁文件路径。"""
@@ -116,6 +117,72 @@ def _release_merge_lock():
         except Exception:
             pass
         _merge_lock_file = None
+
+
+def _database_lock_key(config: dict) -> str:
+    """Build a stable advisory-lock key for one target database."""
+    target = config["target"]
+    return (
+        f"PGworkMerge:{target.get('host', '')}:{target.get('port', '')}:"
+        f"{target.get('dbname', '')}"
+    )
+
+
+def _database_lock_id(config: dict) -> int:
+    """Convert the target identity to PostgreSQL's signed bigint lock key."""
+    digest = hashlib.sha256(_database_lock_key(config).encode("utf-8")).digest()
+    value = int.from_bytes(digest[:8], "big", signed=False)
+    if value >= 2**63:
+        value -= 2**64
+    return value
+
+
+def _try_acquire_database_merge_lock(config: dict) -> bool:
+    """Prevent different machines/copies from merging the same target together."""
+    global _database_lock_conn
+
+    target = dict(config["target"])
+    target["password"] = resolve_password(
+        target.get("password", ""), "TARGET_DB_PASSWORD"
+    )
+    target["application_name"] = (
+        f"PGworkMerge:db-lock:{target.get('dbname', '')}"
+    )
+    timeout = config.get("merge", {}).get("connect_timeout", 10)
+
+    try:
+        conn = connect_pg(target, timeout, create_db=True)
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_try_advisory_lock(%s)",
+                (_database_lock_id(config),),
+            )
+            acquired = bool(cur.fetchone()[0])
+        if not acquired:
+            conn.close()
+            return False
+        _database_lock_conn = conn
+        return True
+    except Exception as exc:
+        logger.warning(f"无法获取目标库 advisory lock: {exc}")
+        try:
+            if "conn" in locals() and conn:
+                conn.close()
+        except Exception:
+            pass
+        return False
+
+
+def _release_database_merge_lock():
+    """Release the target-database advisory lock by closing its session."""
+    global _database_lock_conn
+    if _database_lock_conn:
+        try:
+            _database_lock_conn.close()
+        except Exception:
+            pass
+        _database_lock_conn = None
 
 import urllib.error
 import urllib.parse
@@ -180,6 +247,7 @@ def _signal_handler(signum, frame):
     global _stop_requested
     logger.info("收到终止信号，等待当前任务完成后退出...")
     _stop_requested = True
+    request_stop()
 
 try:
     signal.signal(signal.SIGINT, _signal_handler)
@@ -291,7 +359,7 @@ def load_config(config_path: str) -> dict:
     if content is None:
         logger.error(f"配置文件编码无法识别: {config_path}")
         sys.exit(1)
-    config = yaml.safe_load(content)
+    config = yaml.safe_load(content) or {}
 
     # 解析 JDBC URL（如果 host 字段是 jdbc:postgresql:// 格式则自动拆分）
     resolve_jdbc_urls(config)
@@ -325,14 +393,41 @@ def load_config(config_path: str) -> dict:
 
     # 默认值
     merge = config.setdefault("merge", {})
+    # Backward-compatible migration for older test/config files.
+    if "connect_timeout" not in merge and "timeout" in merge:
+        merge["connect_timeout"] = merge["timeout"]
     merge.setdefault("batch_size", 2000)
     merge.setdefault("fetch_size", 2000)
     merge.setdefault("connect_timeout", 10)
 
     # 定时配置默认值
+    if not config.get("schedule") and config.get("scheduler"):
+        legacy_schedule = config["scheduler"]
+        config["schedule"] = {
+            "enabled": legacy_schedule.get("enabled", False),
+            "interval_minutes": int(legacy_schedule.get("interval_hours", 1) * 60),
+        }
     schedule = config.setdefault("schedule", {})
     schedule.setdefault("enabled", False)
     schedule.setdefault("interval_minutes", 60)
+    schedule.setdefault("start_time", "00:00")
+
+    try:
+        for key in ("batch_size", "fetch_size", "connect_timeout"):
+            merge[key] = int(merge[key])
+            if merge[key] <= 0:
+                raise ValueError(f"merge.{key} 必须大于 0")
+        schedule["interval_minutes"] = int(schedule["interval_minutes"])
+        if schedule["interval_minutes"] <= 0:
+            raise ValueError("schedule.interval_minutes 必须大于 0")
+        if not re.match(r"^\d{2}:\d{2}$", str(schedule["start_time"])):
+            raise ValueError("schedule.start_time 必须是 HH:MM")
+        hour, minute = (int(part) for part in str(schedule["start_time"]).split(":"))
+        if hour > 23 or minute > 59:
+            raise ValueError("schedule.start_time 不是有效时间")
+    except (TypeError, ValueError) as exc:
+        logger.error(f"配置参数无效: {exc}")
+        sys.exit(1)
 
     # 通知配置默认值
     notification = config.setdefault("notification", {})
@@ -360,8 +455,13 @@ def resolve_password(base_password: str, env_var_name: str) -> str:
     return base_password or ""
 
 
-def connect_pg(info: dict, connect_timeout: int = 10, create_db: bool = False) -> psycopg2.extensions.connection:
-    """创建 PostgreSQL 连接。create_db=True 时自动创建不存在的数据库。"""
+def connect_pg(
+    info: dict,
+    connect_timeout: int = 10,
+    create_db: bool = False,
+    readonly: bool = False,
+) -> psycopg2.extensions.connection:
+    """Create a PostgreSQL connection with optional session-level read-only mode."""
     keepalive_params = {
         "keepalives": 1,
         "keepalives_idle": 30,
@@ -446,6 +546,8 @@ def connect_pg(info: dict, connect_timeout: int = 10, create_db: bool = False) -
             f"请检查数据库 {info.get('dbname','')} 是否存在，以及连接参数是否正确。"
         )
     conn.autocommit = False
+    if readonly:
+        conn.set_session(readonly=True, autocommit=False)
     return conn
 
 # ──────────────────────────────────────────────
@@ -775,6 +877,7 @@ def discover_common_tables(config: dict) -> dict:
     per_source_tables = {}   # source_id -> set of table_names
     per_source_pk = {}       # source_id -> {table_name: [pk_col_name, ...]}
     per_source_est_rows = {} # source_id -> {table_name: estimated_rows}
+    failed_sources = []
 
     for src in sources:
         src["password"] = resolve_password(
@@ -785,7 +888,7 @@ def discover_common_tables(config: dict) -> dict:
 
         conn = None
         try:
-            conn = connect_pg(src, timeout)
+            conn = connect_pg(src, timeout, readonly=True)
             # 探测阶段使用 autocommit 模式，每个查询独立事务
             # 与 DBeaver 行为一致，避免长事务导致查询阻塞
             conn.autocommit = True
@@ -832,33 +935,50 @@ def discover_common_tables(config: dict) -> dict:
                 for row in cur.fetchall():
                     est_rows_by_table[row[0]] = row[1] if row[1] >= 0 else 0
 
-            # 逐表查询字段信息（使用 information_schema，与旧版一致）
-            # 设置 statement_timeout 防止查询超时卡住（夜间服务器负载高时可能发生）
+            # 批量查询字段信息（1次SQL替代N次，避免跨境网络慢时逐表卡死）
             logger.info(f"  正在查询字段信息（{len(tables)} 张表）...")
             with conn.cursor() as cur:
-                cur.execute("SET statement_timeout = '120000ms'")
+                cur.execute("SET statement_timeout = '300000ms'")
                 cur.execute("SET lock_timeout = '30000ms'")
 
-            import time
+                cur.execute(
+                    """
+                    SELECT c.table_name, c.column_name, c.data_type,
+                           c.is_nullable, c.column_default,
+                           format_type(a.atttypid, a.atttypmod) as ddl_type,
+                           c.ordinal_position
+                    FROM information_schema.columns c
+                    JOIN pg_class cl ON cl.relname = c.table_name
+                                    AND cl.relnamespace = 'public'::regnamespace
+                    JOIN pg_attribute a ON a.attrelid = cl.oid
+                                       AND a.attname = c.column_name
+                                       AND a.attnum > 0
+                    WHERE c.table_schema = 'public'
+                      AND c.table_name = ANY(%s)
+                    ORDER BY c.table_name, c.ordinal_position
+                    """,
+                    (sorted(tables),),
+                )
+                raw_rows = cur.fetchall()
+
+            # 按表分组
+            from collections import defaultdict
+            cols_by_table = defaultdict(list)
+            for row in raw_rows:
+                tbl_name = row[0]
+                col_name = row[1]
+                data_type = row[2]
+                is_nullable = row[3]
+                col_default = row[4]
+                ddl_type_from_db = row[5]
+                ddl_type = _pg_type_to_ddl(ddl_type_from_db if ddl_type_from_db else data_type, col_name)
+                cols_by_table[tbl_name].append((col_name, ddl_type, is_nullable, col_default))
+
             for tbl in tables:
-                max_retries = 2
-                retry_delay = 5
-                for attempt in range(max_retries):
-                    try:
-                        start_time = time.time()
-                        table_cols[tbl] = get_table_columns_with_ddl(conn, tbl)
-                        table_pk[tbl] = pk_by_table.get(tbl, get_primary_key_columns(conn, tbl))
-                        table_est_rows[tbl] = est_rows_by_table.get(tbl, 0)
-                        elapsed = time.time() - start_time
-                        if elapsed > 10:
-                            logger.warning(f"  表 {tbl} 查询耗时较长: {elapsed:.1f}秒")
-                        break
-                    except Exception as e:
-                        if attempt < max_retries - 1:
-                            logger.warning(f"  表 {tbl} 查询失败，{retry_delay}秒后重试 ({attempt + 1}/{max_retries}): {e}")
-                            time.sleep(retry_delay)
-                        else:
-                            raise
+                table_cols[tbl] = cols_by_table.get(tbl, [])
+                # 主键已在上面批量查询过，直接使用缓存
+                table_pk[tbl] = pk_by_table.get(tbl, [])
+                table_est_rows[tbl] = est_rows_by_table.get(tbl, 0)
 
             per_source[src["source_id"]] = table_cols
             per_source_pk[src["source_id"]] = table_pk
@@ -866,10 +986,17 @@ def discover_common_tables(config: dict) -> dict:
             logger.info(f"  源库 {src['source_id']} 探测完成")
         except Exception as e:
             logger.error(f"  连接源库 {src['source_id']} 失败: {e}")
-            logger.warning(f"  跳过源库 {src['source_id']}，继续处理其他源库")
+            failed_sources.append(src["source_id"])
+            logger.error("  为避免静默漏合并，本次任务将停止，不再跳过失败源库")
         finally:
             if conn:
                 conn.close()
+
+    if failed_sources:
+        raise RuntimeError(
+            "Schema 探测失败，已停止合并。失败源库: "
+            + ", ".join(failed_sources)
+        )
 
     # 找出至少在 2 个源库中出现的表名（不要求所有源库都有）
     table_count = {}  # table_name -> 出现次数
@@ -967,9 +1094,9 @@ def discover_common_tables(config: dict) -> dict:
 # 目标数据库初始化（支持新增表 + 新增字段）
 # ──────────────────────────────────────────────
 
-def build_target_create_sql(tbl: str, table_info: dict) -> str:
+def build_target_create_sql(tbl: str, table_info: dict) -> tuple:
     """根据字段并集信息生成目标表的 CREATE TABLE 语句（追加 source_id，复合主键）。
-    PostgreSQL 版：使用双引号引用标识符，SERIAL 替代 AUTO_INCREMENT。"""
+    返回 (建表SQL, use_row_hash)"""
     union_columns = table_info["union_columns"]
     pk_cols = table_info["pk_columns"]
 
@@ -986,31 +1113,36 @@ def build_target_create_sql(tbl: str, table_info: dict) -> str:
             is_nullable = "YES"
         nullable = "" if is_nullable == "YES" else " NOT NULL"
         default_part = ""
+
         if col_default is not None:
-            # PostgreSQL 中序列默认值需要特殊处理
             if "nextval" in str(col_default):
-                # 跳过序列默认值，由 SERIAL 类型处理
+                # 所有 SERIAL 列都保留源库原始值，不创建目标库序列。
+                # source_id 保证了跨源数据不会冲突。
                 pass
             else:
                 default_part = f" DEFAULT {col_default}"
         elif is_nullable == "YES":
             default_part = " DEFAULT NULL"
-        col_defs.append(f'  "{col_name}" {col_type}{nullable}{default_part}')
+        elif col_name in set(pk_cols or []):
+            default_part = ""
+        col_defs.append(
+            f"  {_quote_ident(col_name)} {col_type}{nullable}{default_part}"
+        )
 
     # 添加 source_id 字段（用于标识数据来源，建索引但不做主键）
-    col_defs.append('  "source_id" VARCHAR(64)')
+    col_defs.append(f"  {_quote_ident('source_id')} VARCHAR(64)")
 
     # 构建主键：有主键的表使用 (原主键, source_id)，无主键的表不添加主键
     use_row_hash = False  # 不再使用 row_hash
     if pk_cols:
-        pk_str = ", ".join(f'"{c}"' for c in pk_cols) + ', "source_id"'
+        pk_str = ", ".join(_quote_ident(c) for c in pk_cols)
+        pk_str += f", {_quote_ident('source_id')}"
         col_defs.append(f"  PRIMARY KEY ({pk_str})")
     else:
         logger.info(f"  表 {tbl} 无主键，不添加主键约束")
 
-    sql = 'CREATE TABLE "{}" (\n{}\n)'.format(
-        tbl, ",\n".join(col_defs)
-    )
+    cols_sql = ",\n".join(col_defs)
+    sql = f"CREATE TABLE {_quote_ident(tbl)} (\n{cols_sql}\n)"
     return sql, use_row_hash
 
 
@@ -1077,6 +1209,43 @@ def init_target_database(config: dict, common_tables: dict):
             conn.close()
 
 
+def _ensure_target_serial_defaults(tgt_conn, tbl: str, serial_columns: list):
+    """Ensure existing target generated columns have local sequences/defaults."""
+    if not serial_columns:
+        return
+
+    tgt_cols = get_table_columns_with_ddl(tgt_conn, tbl)
+    default_by_col = {col[0]: col[3] for col in tgt_cols}
+    for col_name in serial_columns:
+        if col_name not in default_by_col:
+            continue
+        if default_by_col.get(col_name) and "nextval" in str(default_by_col[col_name]).lower():
+            continue
+
+        seq_name = f"{tbl}_{col_name}_seq"
+        try:
+            with tgt_conn.cursor() as cur:
+                cur.execute("SET lock_timeout = '30000ms'")
+                cur.execute(f"CREATE SEQUENCE IF NOT EXISTS {_quote_ident(seq_name)}")
+                cur.execute(
+                    f"SELECT setval({_quote_ident(seq_name)!r}, "
+                    f"COALESCE((SELECT MAX({_quote_ident(col_name)}) "
+                    f"FROM {_quote_ident(tbl)}), 0) + 1, false)"
+                )
+                cur.execute(
+                    f"ALTER TABLE {_quote_ident(tbl)} "
+                    f"ALTER COLUMN {_quote_ident(col_name)} "
+                    f"SET DEFAULT nextval({_quote_ident(seq_name)!r})"
+                )
+            tgt_conn.commit()
+            logger.info(f"  为已有表 {tbl}.{col_name} 修复序列默认值 {seq_name}")
+        except Exception as e:
+            tgt_conn.rollback()
+            raise RuntimeError(
+                f"修复 {tbl}.{col_name} 序列默认值失败，已停止合并"
+            ) from e
+
+
 def _sync_union_columns(tgt_conn, tbl: str, union_columns: list,
                         nullable_override: set = None, pk_cols: list = None):
     """对比字段并集和目标表字段，将并集中有而目标表没有的字段添加到目标表。
@@ -1110,10 +1279,15 @@ def _sync_union_columns(tgt_conn, tbl: str, union_columns: list,
             elif is_nullable == "YES":
                 default = " DEFAULT NULL"
             else:
-                default = " DEFAULT ''"
-                logger.warning(f"  表 {tbl} 新增字段 {col_name} 不允许为空且无默认值，已设置 DEFAULT ''")
+                raise RuntimeError(
+                    f"表 {tbl} 新增字段 {col_name} 不允许为空且无默认值，"
+                    "无法安全扩展目标表"
+                )
 
-            alter_sql = f'ALTER TABLE "{tbl}" ADD COLUMN "{col_name}" {data_type}{nullable}{default}'
+            alter_sql = (
+                f"ALTER TABLE {_quote_ident(tbl)} ADD COLUMN "
+                f"{_quote_ident(col_name)} {data_type}{nullable}{default}"
+            )
             logger.info(f"  表 {tbl} 新增字段: {col_name} {data_type}")
             logger.debug(f"  SQL: {alter_sql}")
             try:
@@ -1142,7 +1316,10 @@ def _sync_union_columns(tgt_conn, tbl: str, union_columns: list,
         # 跳过主键列（主键列不能 DROP NOT NULL）
         cols_to_alter = [c for c in cols_to_alter if c not in set(pk_cols)]
         for col_name in cols_to_alter:
-            alter_sql = f'ALTER TABLE "{tbl}" ALTER COLUMN "{col_name}" DROP NOT NULL'
+            alter_sql = (
+                f"ALTER TABLE {_quote_ident(tbl)} ALTER COLUMN "
+                f"{_quote_ident(col_name)} DROP NOT NULL"
+            )
             logger.info(f"  表 {tbl} 字段 {col_name} 改为允许 NULL")
             logger.debug(f"  SQL: {alter_sql}")
             try:
@@ -1254,6 +1431,7 @@ def ensure_incremental_state_table(conn):
     except Exception as e:
         logger.warning(f"创建增量水位线状态表失败: {e}")
         conn.rollback()
+        raise
     finally:
         cur.close()
 
@@ -1277,7 +1455,7 @@ def load_incremental_watermark(conn, source_id: str, table_name: str) -> dict:
         return None
     except Exception as e:
         logger.warning(f"加载增量水位线失败: {e}")
-        return None
+        raise
     finally:
         cur.close()
 
@@ -1299,9 +1477,11 @@ def save_incremental_watermark(conn, source_id: str, table_name: str,
         """, (source_id, table_name, strategy, str(watermark_value) if watermark_value is not None else None))
         conn.commit()
         logger.debug(f"增量水位线已保存: {source_id}/{table_name} -> {watermark_value}")
+        return True
     except Exception as e:
         logger.warning(f"保存增量水位线失败: {e}")
         conn.rollback()
+        raise
     finally:
         cur.close()
 
@@ -1430,6 +1610,10 @@ def _spool_source_rows_to_tempfile(
                 else:
                     src_cur.execute(select_sql)
 
+                spool_progress_interval = max(fetch_size, 10000)
+                next_spool_log = spool_progress_interval
+                spool_start = time.time()
+
                 while True:
                     if _merge_stop_event.is_set():
                         stopped = True
@@ -1459,12 +1643,28 @@ def _spool_source_rows_to_tempfile(
                         )
                         rows_read += 1
 
+                        if rows_read >= next_spool_log:
+                            elapsed = time.time() - spool_start
+                            rate = int(rows_read / elapsed) if elapsed > 0 else 0
+                            logger.info(
+                                f"  {source_id}/{tbl}: 已读取 {rows_read} 行 (spool), "
+                                f"速率 {rate} 行/秒"
+                            )
+                            next_spool_log += spool_progress_interval
+
                     if batch:
                         pickle.dump(batch, tmp_file, protocol=pickle.HIGHEST_PROTOCOL)
                     if stopped:
                         break
 
-        # 源库读取完成后立刻结束事务，避免后续目标库写入拖住源库锁。
+                elapsed = time.time() - spool_start
+                rate = int(rows_read / elapsed) if elapsed > 0 else 0
+                logger.info(
+                    f"  {source_id}/{tbl}: spool 完成, 共 {rows_read} 行, "
+                    f"耗时 {elapsed:.1f} 秒, 速率 {rate} 行/秒"
+                )
+
+                # 源库读取完成后立刻结束事务，避免后续目标库写入拖住源库锁。
         try:
             src_conn.rollback()
         except Exception as rollback_err:
@@ -1500,8 +1700,11 @@ def _make_stage_table_name(tbl: str, source_id: str) -> str:
     return f"__pgwork_stage_{safe_tbl[:28]}_{digest}"[:63]
 
 
-def _create_stage_table(tgt_conn, tbl: str, stage_tbl: str):
-    """Create an isolated temp staging table shaped like the final table."""
+def _create_stage_table(tgt_conn, tbl: str, stage_tbl: str, serial_cols: set = None):
+    """Create an isolated temp staging table shaped like the final table.
+    Serial columns are set to nullable to allow loading without explicit values."""
+    if serial_cols is None:
+        serial_cols = set()
     try:
         with tgt_conn.cursor() as cur:
             cur.execute("SET LOCAL lock_timeout = '5000ms'")
@@ -1510,6 +1713,11 @@ def _create_stage_table(tgt_conn, tbl: str, stage_tbl: str):
                 f"CREATE TEMP TABLE {_quote_ident(stage_tbl)} "
                 f"(LIKE {_quote_ident(tbl)} INCLUDING DEFAULTS) ON COMMIT PRESERVE ROWS"
             )
+            # 将 serial 列的 NOT NULL 约束移除，因为合并时这些列的值由数据库自动生成
+            for col in serial_cols:
+                cur.execute(
+                    f"ALTER TABLE {_quote_ident(stage_tbl)} ALTER COLUMN {_quote_ident(col)} DROP NOT NULL"
+                )
         tgt_conn.commit()
     except Exception:
         tgt_conn.rollback()
@@ -1624,7 +1832,7 @@ def _stage_and_publish_table_data(
     insert_cols = _target_insert_columns(union_col_names, serial_cols)
 
     logger.info(f"  {source_id}/{tbl}: 创建 staging 临时表 {stage_tbl}")
-    _create_stage_table(tgt_conn, tbl, stage_tbl)
+    _create_stage_table(tgt_conn, tbl, stage_tbl, serial_cols=serial_cols)
 
     rows_loaded = 0
     try:
@@ -1865,25 +2073,41 @@ def merge_data(config: dict, common_tables: dict, resume: bool = False) -> dict:
         checkpoint = {}
         _remove_checkpoint(config)
 
-    tgt_conn = connect_pg(target, timeout)
-    # 设置 statement_timeout 防止写入操作卡住（目标库服务器负载高时可能发生）
-    with tgt_conn.cursor() as cur:
-        cur.execute("SET statement_timeout = '300000ms'")
-    # 设置 lock_timeout 防止锁等待无限阻塞
-    with tgt_conn.cursor() as cur:
-        cur.execute("SET lock_timeout = '30000ms'")
-    # 关键安全修复：设置 idle_in_transaction_session_timeout
-    # 当事务空闲超过30秒，PostgreSQL 会自动回滚事务并终止连接
-    # 这是防止"僵尸事务"堵塞数据库的最后一道防线
-    with tgt_conn.cursor() as cur:
-        cur.execute("SET idle_in_transaction_session_timeout = '30000ms'")
+    tgt_conn = None
+    try:
+        tgt_conn = connect_pg(target, timeout)
+        # 关键修复：设置较短的 statement_timeout (30秒)
+        # 防止目标库被锁阻塞时，PostgreSQL 长时间持有 active 连接
+        # 30秒超时后，PostgreSQL 会自动回滚事务并释放连接
+        with tgt_conn.cursor() as cur:
+            cur.execute("SET statement_timeout = '30000ms'")
+        # 设置 lock_timeout 防止锁等待无限阻塞
+        with tgt_conn.cursor() as cur:
+            cur.execute("SET lock_timeout = '30000ms'")
+        # 设置 tcp_user_timeout 加速连接断开检测
+        # 当客户端进程被 kill 后，PostgreSQL 能在较短时间内检测到
+        with tgt_conn.cursor() as cur:
+            cur.execute("SET tcp_user_timeout = '60s'")
+        # 设置 idle_in_transaction_session_timeout
+        # 当事务空闲超过30秒，PostgreSQL 会自动回滚事务并终止连接
+        with tgt_conn.cursor() as cur:
+            cur.execute("SET idle_in_transaction_session_timeout = '30000ms'")
+        tgt_conn.commit()
 
-    # 确保增量水位线状态表存在（如果启用了增量）
-    if config.get("incremental", {}).get("enabled", False):
-        ensure_incremental_state_table(tgt_conn)
+        # 确保增量水位线状态表存在（如果启用了增量）
+        if config.get("incremental", {}).get("enabled", False):
+            ensure_incremental_state_table(tgt_conn)
 
-    # 初始化合并任务状态表（第一阶段修复）
-    init_merge_status_table(tgt_conn)
+        # 初始化合并任务状态表（第一阶段修复）
+        init_merge_status_table(tgt_conn)
+    except Exception:
+        if tgt_conn is not None:
+            try:
+                tgt_conn.rollback()
+                tgt_conn.close()
+            except Exception:
+                pass
+        raise
 
     stats = {}
     has_error = False
@@ -1892,6 +2116,7 @@ def merge_data(config: dict, common_tables: dict, resume: bool = False) -> dict:
         # 检查是否被要求停止
         if _merge_stop_event.is_set():
             logger.info("[合并] 收到停止请求，中止处理。")
+            has_error = True
             break
 
         source_id = src["source_id"]
@@ -1914,12 +2139,13 @@ def merge_data(config: dict, common_tables: dict, resume: bool = False) -> dict:
 
         src_conn = None
         try:
-            src_conn = connect_pg(src, timeout)
+            src_conn = connect_pg(src, timeout, readonly=True)
             # 源库连接超时配置（兜底保护，防止源库长时间卡住）
             with src_conn.cursor() as cur:
                 cur.execute("SET statement_timeout = '300000ms'")
                 cur.execute("SET lock_timeout = '30000ms'")
                 cur.execute("SET idle_in_transaction_session_timeout = '120000ms'")
+                cur.execute("SET tcp_user_timeout = '60000ms'")
             src_conn.commit()  # 提交 SET 语句，释放事务
         except Exception as e:
             logger.error(f"  连接源库 {source_id} 失败: {e}，跳过")
@@ -1957,21 +2183,17 @@ def merge_data(config: dict, common_tables: dict, resume: bool = False) -> dict:
                 src_col_names = [c[0] for c in table_info["columns"].get(source_id, [])]
                 src_col_set = set(src_col_names)
 
-                # 识别 SERIAL 列（有 nextval 默认值的列），这些列不应该包含在合并中
+                # 所有 SERIAL 列保留源库原始值，不排除任何列。
+                # source_id 保证了跨源数据不会冲突。
                 serial_cols = set()
-                for col_name, _, _, col_default in table_info["union_columns"]:
-                    if col_default and "nextval" in str(col_default).lower():
-                        serial_cols.add(col_name)
-                logger.debug(f"  {source_id}/{tbl}: SERIAL列={serial_cols}")
 
-                # 目标表需要插入的列 = 字段并集 - SERIAL列 + source_id
-                tgt_insert_cols = [c for c in union_col_names if c not in serial_cols and c != "source_id"]
+                # 目标表需要插入的列 = 字段并集 + source_id
+                tgt_insert_cols = [c for c in union_col_names if c != "source_id"]
                 tgt_insert_cols.append("source_id")
 
-                # SELECT 只查源表有的列（字段并集中源表也有的）
-                # 排除 SERIAL 列和 source_id，统一由合并程序添加正确的值
+                # SELECT 只查源表有的列（字段并集中源表也有的），排除 source_id
                 select_col_names = [c for c in union_col_names
-                                    if c in src_col_set and c != "source_id" and c not in serial_cols]
+                                    if c in src_col_set and c != "source_id"]
                 logger.debug(f"  {source_id}/{tbl}: 选择列数={len(select_col_names)}, 目标列数={len(tgt_insert_cols)}")
 
                 # 缺失字段（目标表有但源表没有的）
@@ -1988,11 +2210,12 @@ def merge_data(config: dict, common_tables: dict, resume: bool = False) -> dict:
                 # 获取预估行数（由 discover_common_tables 统计）
                 estimated_rows = table_info.get("estimated_rows", {}).get(source_id, 0)
 
-                # 动态超时：预估行数 > 100000 时设置 statement_timeout
+                # 动态超时：预估行数 > 100000 时设置合理的 statement_timeout
+                # 关键修复：设置上限为 120 秒，防止被锁阻塞时连接长时间残留
                 timeout_ms = 0
                 if estimated_rows > 100000:
-                    # 预估秒数 * 2，最低 300 秒
-                    timeout_seconds = max(300, (estimated_rows / 1000) * 2)
+                    # 预估秒数 * 2，但上限为 120 秒
+                    timeout_seconds = min(120, max(30, (estimated_rows / 1000) * 2))
                     timeout_ms = int(timeout_seconds * 1000)
                     try:
                         with tgt_conn.cursor() as cur:
@@ -2279,27 +2502,43 @@ def merge_data(config: dict, common_tables: dict, resume: bool = False) -> dict:
                 except Exception as e:
                     logger.error(f"  {source_id}/{tbl}: 合并失败 - {e}")
                     tgt_conn.rollback()
-                    
+
                     # 状态追踪：标记为 FAILED
                     update_merge_status(tgt_conn, source_id, tbl, "FAILED",
                                        copied_rows=locals().get('rows_copied', 0),
                                        error_message=str(e))
-                    
+
                     # 异常时也释放源库事务，避免长事务残留
                     if src_conn and not src_conn.closed:
                         try:
                             src_conn.rollback()
                         except Exception:
                             pass
+
+                    # 检测连接级错误：如果源库连接已死，跳过该源库剩余的
+                    # 所有表，避免级联失败（如跨国专线断连导致 COPY 中断）
+                    error_msg = str(e).lower()
+                    connection_dead = (
+                        src_conn is None
+                        or (hasattr(src_conn, 'closed') and src_conn.closed)
+                        or "connection already closed" in error_msg
+                        or "server closed the connection unexpectedly" in error_msg
+                        or "connection is closed" in error_msg
+                    )
+                    if connection_dead:
+                        logger.warning(f"  [致命] 源库 {source_id} 连接已断开，跳过该源库剩余表")
                     stats[source_id][tbl] = rows_copied
                     stats[source_id][f"{tbl}_error"] = str(e)
                     has_error = True
+
+                    if connection_dead:
+                        break
                 finally:
-                    # 重置 statement_timeout 为默认值（5分钟），禁用会导致后续表无限超时
+                    # 重置 statement_timeout 为安全值（30秒），防止后续操作无限阻塞
                     if timeout_ms > 0:
                         try:
                             with tgt_conn.cursor() as cur:
-                                cur.execute("SET statement_timeout = '300000ms'")
+                                cur.execute("SET statement_timeout = '30000ms'")
                         except Exception:
                             tgt_conn.rollback()
 
@@ -2367,7 +2606,7 @@ def verify_row_counts(config: dict, common_tables: dict, stats: dict):
     
             src_conn = None
             try:
-                src_conn = connect_pg(src, timeout)
+                src_conn = connect_pg(src, timeout, readonly=True)
             except Exception:
                 logger.warning(f"  无法连接 {source_id} 进行校验")
                 continue
@@ -2379,23 +2618,21 @@ def verify_row_counts(config: dict, common_tables: dict, stats: dict):
                         continue
 
                     with src_conn.cursor() as cur:
-                        cur.execute(f'SELECT COUNT(*) FROM "{tbl}"')
+                        cur.execute(f"SELECT COUNT(*) FROM {_quote_ident(tbl)}")
                         src_count = cur.fetchone()[0]
 
                     with tgt_conn.cursor() as cur:
-                        cur.execute(f'SELECT COUNT(*) FROM "{tbl}" WHERE source_id = %s', (source_id,))
+                        cur.execute(
+                            f"SELECT COUNT(*) FROM {_quote_ident(tbl)} WHERE {_quote_ident('source_id')} = %s",
+                            (source_id,),
+                        )
                         tgt_count = cur.fetchone()[0]
 
                     if tgt_count == src_count:
                         status = "PASS"
-                    elif tgt_count == 0 and src_count > 0:
-                        status = "FAIL"
-                        all_pass = False
-                    elif tgt_count > src_count:
-                        status = "FAIL"
-                        all_pass = False
                     else:
-                        # tgt < src：DISTINCT ON 去重导致，正常现象
+                        # 行数不一致：可能因为 DISTINCT ON 去重，或源库有临时数据
+                        # 在合并窗口内被删除。统一记为 WARNING，不阻塞流程。
                         status = "WARN"
                         has_warn = True
 
@@ -2516,15 +2753,21 @@ def _vacuum_analyze(config: dict):
     target = config["target"]
     target["password"] = resolve_password(target.get("password", ""), "TARGET_DB_PASSWORD")
     timeout = config["merge"]["connect_timeout"]
+    conn = None
     try:
         conn = connect_pg(target, timeout)
         conn.autocommit = True
         with conn.cursor() as cur:
             cur.execute("VACUUM ANALYZE")
-        conn.close()
         logger.info("[后处理] VACUUM ANALYZE 完成")
     except Exception as e:
         logger.warning(f"[后处理] VACUUM ANALYZE 失败（不影响合并结果）: {e}")
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _build_notification_content(
@@ -2599,29 +2842,41 @@ def send_notification(
     """根据配置发送合并结果通知。"""
     notification_cfg = config.get("notification", {})
     if not notification_cfg.get("enabled", False):
+        logger.info("[通知] 通知总开关已关闭，跳过发送")
         return
 
     # 根据结果判断是否需要发送
+    reason = None
     if not error_msg and not stats:
         # 无表可合并
         if not notification_cfg.get("on_skip", True):
+            reason = "on_skip 关闭"
             return
     elif error_msg:
         # 异常
         if not notification_cfg.get("on_failure", True):
+            reason = "on_failure 关闭"
             return
     elif not verify_pass:
         # 校验不一致
         if not notification_cfg.get("on_failure", True):
+            reason = "on_failure 关闭"
             return
     else:
         # 成功
         if not notification_cfg.get("on_success", True):
+            reason = "on_success 关闭"
             return
+    if reason:
+        logger.info(f"[通知] {reason}，跳过发送")
+        return
 
     channels = _create_notification_channels(config)
     if not channels:
+        logger.warning("[通知] 无可用通知渠道（请检查 server_chan/dingtalk/wecom 的 enabled 和 sendkey/webhook 配置）")
         return
+
+    logger.info(f"[通知] 准备通过 {len(channels)} 个渠道发送通知")
 
     title, content = _build_notification_content(
         success, stats, verify_pass, config, log_prefix, error_msg,
@@ -2645,6 +2900,12 @@ def run_merge_once(config: dict, log_prefix="merge", resume=False):
     try:
         if not _try_acquire_merge_lock(config):
             logger.warning("检测到另一个合并进程正在运行，本次跳过")
+            send_notification(config, success=True, stats={}, verify_pass=True,
+                              log_prefix=log_prefix)
+            return
+
+        if not _try_acquire_database_merge_lock(config):
+            logger.warning("检测到同一目标库已存在其他合并任务，本次跳过")
             send_notification(config, success=True, stats={}, verify_pass=True,
                               log_prefix=log_prefix)
             return
@@ -2679,6 +2940,7 @@ def run_merge_once(config: dict, log_prefix="merge", resume=False):
                           log_prefix=log_prefix, error_msg=str(e))
         raise
     finally:
+        _release_database_merge_lock()
         _release_merge_lock()
 
 

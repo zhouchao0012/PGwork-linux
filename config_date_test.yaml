@@ -1,0 +1,44 @@
+sources:
+  - name: source1
+    source_id: source1
+    host: localhost
+    port: 5432
+    user: postgres
+    password: your_password_here
+    dbname: test_date_source1
+  - name: source2
+    source_id: source2
+    host: localhost
+    port: 5432
+    user: postgres
+    password: your_password_here
+    dbname: test_date_source2
+
+target:
+  host: localhost
+  port: 5432
+  user: postgres
+  password: your_password_here
+  dbname: test_date_target
+
+merge:
+  batch_size: 2000
+  fetch_size: 2000
+  timeout: 300
+
+scheduler:
+  enabled: false
+  interval_hours: 1
+
+notification:
+  enabled: false
+
+incremental:
+  enabled: true
+  default_strategy: full_refresh
+  default_lookback_hours: 24
+  tables:
+    sensor_data:
+      strategy: time_window
+      time_column: collect_time
+      lookback_hours: 24

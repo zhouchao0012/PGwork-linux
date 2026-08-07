@@ -381,6 +381,8 @@ class App(ctk.CTk):
         self.schedule_stop_event = threading.Event()
         self._next_merge_time = None
         self.schedule_process = None
+        self._merge_launching = False
+        self._schedule_launching = False
         self._auto_toast = None  # 跟踪当前自动合并 toast 窗口
         self._discovered_table_count = None  # 探测结果缓存
 
@@ -1027,82 +1029,7 @@ class App(ctk.CTk):
                 if not _check_config(config):
                     return
 
-                sources = config.get("sources", [])
-                timeout = config.get("merge", {}).get("connect_timeout", 10)
-
-                per_source = {}
-                per_source_tables = {}
-
-                for i, src in enumerate(sources):
-                    sid = src.get("source_id", "")
-                    # 更新进度提示
-                    self.after(0, lambda s=sid, idx=i+1, total=len(sources):
-                        self._update_discover_progress(f"正在连接源库 {s}（{idx}/{total}）..."))
-                    try:
-                        # PGCLIENTENCODING 已在模块顶部全局设置
-                        try:
-                            conn = psycopg2.connect(
-                                host=src["host"], port=int(src["port"]),
-                                user=src["user"], password=src.get("password", ""),
-                                dbname=src["dbname"], connect_timeout=timeout,
-                            )
-                        except UnicodeDecodeError:
-                            raise ConnectionError(
-                                f"连接源库 {sid} 失败：数据库不存在或连接参数错误"
-                            )
-                        # 探测阶段使用 autocommit 模式，每个查询独立事务
-                        # 与 DBeaver 行为一致，避免长事务导致查询阻塞
-                        conn.autocommit = True
-
-                        self.after(0, lambda s=sid: self._update_discover_progress(
-                            f"正在查询源库 {s} 的表结构..."))
-
-                        with conn.cursor() as cur:
-                            cur.execute(
-                                "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
-                            )
-                            tables = {row[0] for row in cur.fetchall()}
-
-                        # 逐表查询字段信息（使用 information_schema，与旧版一致）
-                        table_cols = {}
-                        for tbl in tables:
-                            with conn.cursor() as cur:
-                                cur.execute(
-                                    "SELECT column_name, is_nullable "
-                                    "FROM information_schema.columns "
-                                    "WHERE table_schema = 'public' AND table_name = %s "
-                                    "ORDER BY ordinal_position",
-                                    (tbl,)
-                                )
-                                cols = [(row[0], row[1]) for row in cur.fetchall()]
-                                table_cols[tbl] = tuple(cols)
-
-                        per_source[sid] = table_cols
-                        per_source_tables[sid] = tables
-                        conn.close()
-                    except Exception as e:
-                        raise Exception(f"连接源库 {sid} 失败: {e}")
-
-                # 找出至少在 2 个源库中出现的表名（与 merge.py 的 discover_common_tables 逻辑一致）
-                if not per_source_tables:
-                    tables_result = {}
-                else:
-                    table_count = {}
-                    for tables in per_source_tables.values():
-                        for tbl in tables:
-                            table_count[tbl] = table_count.get(tbl, 0) + 1
-                    common_names = {tbl for tbl, cnt in table_count.items() if cnt >= 2}
-                    tables_result = {}
-                    for tbl in sorted(common_names):
-                        # 取所有源库该表的字段并集（不再要求字段完全一致）
-                        seen = set()
-                        union_cols = []
-                        for sid in per_source:
-                            for col in per_source[sid].get(tbl, []):
-                                if col[0] not in seen:
-                                    seen.add(col[0])
-                                    union_cols.append(col)
-                        tables_result[tbl] = {"columns": union_cols}
+                tables_result = merge_mod.discover_common_tables(config)
 
                 def _update():
                     for w in self.discover_result_frame.winfo_children():
@@ -1131,7 +1058,7 @@ class App(ctk.CTk):
                         row.pack(fill="x", pady=1)
                         ctk.CTkLabel(row, text=tbl_name, font=ctk.CTkFont(size=12),
                                       text_color=TEXT_PRIMARY, width=200).pack(side="left")
-                        col_count = len(tbl_info.get("columns", []))
+                        col_count = len(tbl_info.get("union_columns", []))
                         ctk.CTkLabel(row, text=str(col_count), font=ctk.CTkFont(size=12),
                                       text_color=TEXT_PRIMARY, width=80).pack(side="left")
                         ctk.CTkLabel(row, text="✅ 可合并", font=ctk.CTkFont(size=12),
@@ -1171,6 +1098,7 @@ class App(ctk.CTk):
         self.merge_output.insert("end", "正在启动续传合并（跳过已完成部分）...\n")
         self.merge_btn.configure(state="disabled")
         self.resume_merge_btn.configure(state="disabled")
+        self.stop_merge_btn.configure(state="normal")
         self.stop_merge_btn.pack(side="right")
         merge_mod.clear_stop_flag()
 
@@ -1191,6 +1119,7 @@ class App(ctk.CTk):
         self.merge_output.insert("end", "正在启动合并...\n")
         self.merge_btn.configure(state="disabled")
         self.resume_merge_btn.configure(state="disabled")
+        self.stop_merge_btn.configure(state="normal")
         self.stop_merge_btn.pack(side="right")
         merge_mod.clear_stop_flag()
 
@@ -1205,17 +1134,20 @@ class App(ctk.CTk):
     def _run_merge_subprocess(self, resume=False):
         """通过独立 worker 子进程执行合并，关闭 GUI 时可强制终止。"""
         def _run():
+            proc = None
             try:
                 cmd = _build_merge_worker_command(prefix="manual", resume=resume)
-                self.merge_process = subprocess.Popen(
+                proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     bufsize=0,
                     cwd=_PROJECT_ROOT,
                     env=_get_worker_env(),
                 )
+                self.merge_process = proc
+                self._merge_launching = False
 
-                fd = self.merge_process.stdout.fileno()
+                fd = proc.stdout.fileno()
                 buf = b""
                 while True:
                     chunk = os.read(fd, 4096)
@@ -1233,21 +1165,23 @@ class App(ctk.CTk):
                     if line:
                         self.after(0, lambda l=line: self._append_merge_output(l))
 
-                self.merge_process.wait()
+                proc.wait()
 
-                if self.merge_process.returncode == 0:
+                if proc.returncode == 0:
                     self.after(0, lambda: self._append_merge_output("\n✅ 合并进程正常结束"))
                 else:
-                    self.after(0, lambda: self._append_merge_output(f"\n❌ 合并进程退出，返回码: {self.merge_process.returncode}"))
+                    self.after(0, lambda: self._append_merge_output(f"\n❌ 合并进程退出，返回码: {proc.returncode}"))
 
             except Exception as e:
-                self.after(0, lambda: self._append_merge_output(f"\n❌ 启动合并进程失败: {e}"))
+                self.after(0, lambda err=e: self._append_merge_output(f"\n❌ 启动合并进程失败: {err}"))
 
             finally:
+                self._merge_launching = False
                 self.merge_running = False
                 self.merge_process = None
                 self.after(0, self._on_merge_finished)
 
+        self._merge_launching = True
         threading.Thread(target=_run, daemon=True).start()
 
     def _run_merge_direct(self, resume=False):
@@ -1258,26 +1192,101 @@ class App(ctk.CTk):
         self.merge_output.insert("end", text + "\n")
         self.merge_output.see("end")
 
-    def _stop_merge(self):
-        if _FROZEN:
-            # EXE 模式：设置停止标志，合并线程在下一张表处理前检查并退出
-            merge_mod.request_stop()
-            self._append_merge_output("\n⏹ 已请求停止，等待当前表处理完成后中止...")
-            return
-        if self.merge_process and self.merge_running:
+    def _get_active_worker_process(self):
+        """返回当前正在运行的 worker 进程及其标签。"""
+        if self.merge_process and self.merge_process.poll() is None:
+            return self.merge_process, "手动合并"
+        if self.schedule_process and self.schedule_process.poll() is None:
+            return self.schedule_process, "定时合并"
+        return None, None
+
+    def _terminate_worker_process_async(self, proc, label, stop_msg, done_msg, force_msg):
+        """在后台终止 worker，避免 GUI 阻塞。"""
+        def _worker():
             try:
-                self.merge_process.terminate()
-                self._append_merge_output("\n⏹ 已发送终止信号...")
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                    self.after(0, lambda: self._append_merge_output(done_msg))
+                except subprocess.TimeoutExpired:
+                    self.after(0, lambda: self._append_merge_output(force_msg))
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    self.after(0, lambda: self._append_merge_output(f"\n⏹ {label} worker 已强制结束"))
             except Exception as e:
-                self._append_merge_output(f"\n❌ 终止失败: {e}")
+                self.after(0, lambda err=e: self._append_merge_output(f"\n❌ 终止失败: {err}"))
+            finally:
+                if proc is self.merge_process and self.merge_process is proc:
+                    self.after(0, lambda: setattr(self, "merge_process", None))
+                if proc is self.schedule_process and self.schedule_process is proc:
+                    self.after(0, lambda: setattr(self, "schedule_process", None))
+
+        self._append_merge_output(stop_msg)
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _stop_merge(self):
+        # 先设置协作停止标志，兼容旧的线程内执行路径。
+        merge_mod.request_stop()
+
+        proc, label = self._get_active_worker_process()
+        if proc:
+            self.stop_merge_btn.configure(state="disabled")
+            self._terminate_worker_process_async(
+                proc,
+                label,
+                f"\n⏹ 已请求停止，正在终止{label} worker 进程...",
+                f"\n⏹ {label} worker 已停止",
+                f"\n⚠️ {label} worker 未及时退出，执行强制结束...",
+            )
+            return
+
+        if self._merge_launching or self._schedule_launching:
+            self.stop_merge_btn.configure(state="disabled")
+            self._append_merge_output("\n⏳ worker 正在启动，停止请求已记录")
+            return
+
+        if self._merge_thread and self._merge_thread.is_alive():
+            self._append_merge_output("\n⏹ 已请求停止，当前为旧线程执行路径，将在下一个停止检查点退出...")
+            return
+
+        self._append_merge_output("\nℹ️ 当前没有正在运行的合并 worker")
 
     def _on_merge_finished(self, show_notification=True):
         self.merge_btn.configure(state="normal")
         self.resume_merge_btn.configure(state="normal")
+        self.stop_merge_btn.configure(state="normal")
         self.stop_merge_btn.pack_forget()
         self._parse_verification_results()
         if show_notification:
             self._show_merge_result_notification()
+
+    def _finalize_close(self):
+        """在主线程完成最终关闭动作。"""
+        for handler in logging.getLogger().handlers[:]:
+            if isinstance(handler, logging.FileHandler):
+                try:
+                    handler.close()
+                    logging.getLogger().removeHandler(handler)
+                except Exception:
+                    pass
+
+        try:
+            import ctypes
+            _h = getattr(self, "_mutex_handle", None)
+            if _h:
+                ctypes.windll.kernel32.ReleaseMutex(_h)
+                ctypes.windll.kernel32.CloseHandle(_h)
+        except Exception:
+            pass
+
+        self.destroy()
+        sys.exit(0)
 
     def _show_merge_result_notification(self):
         """手动合并完成后显示 toast 通知（自动消失，无需手动关闭）"""
@@ -1745,7 +1754,11 @@ class App(ctk.CTk):
             self._start_schedule_thread(start_time, interval)
             messagebox.showinfo("成功", "定时配置已保存，后台定时任务已启动")
         else:
-            self._stop_schedule_thread()
+            def _stop_async():
+                self._stop_schedule_thread()
+                self.after(0, self._update_schedule_status_display)
+
+            threading.Thread(target=_stop_async, daemon=True).start()
             messagebox.showinfo("成功", "定时配置已保存，定时任务已停止")
 
         self._update_schedule_status_display()
@@ -1829,70 +1842,55 @@ class App(ctk.CTk):
         5. 释放互斥锁
         6. 销毁窗口
         """
+        if getattr(self, "_close_in_progress", False):
+            return
+        self._close_in_progress = True
+
         # 1. 请求停止正在运行的合并（发送信号，不等结果）
         merge_mod.request_stop()
+        self.schedule_stop_event.set()
+        self.stop_merge_btn.configure(state="disabled")
 
-        # 2. 停止定时任务线程（含终止定时合并子进程）
-        self._stop_schedule_thread()
-
-        # 3. 关闭时自动禁用定时任务，下次启动不会自动执行
-        try:
-            config = load_config()
-            if config and config.get("schedule", {}).get("enabled"):
-                config["schedule"]["enabled"] = False
-                save_config(config)
-        except Exception:
-            pass
-
-        # 4. 终止手动合并子进程（开发模式）
-        #    子进程被杀后，OS 会回收其所有 TCP 连接，PostgreSQL 可立即检测
-        if self.merge_process and self.merge_process.poll() is None:
+        # 2. 后台执行完整清理，避免主线程阻塞导致 GUI “未响应”
+        def _cleanup_worker():
             try:
-                self.merge_process.terminate()
-                try:
-                    self.merge_process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    self.merge_process.kill()
-                    self.merge_process.wait(timeout=5)
-            except Exception:
-                pass
-            self.merge_process = None
+                # 停止定时任务线程及其 worker 子进程
+                self._stop_schedule_thread()
 
-        # 5. 等待 EXE 模式下的合并工作线程安全结束
-        #    线程已收到停止信号（步骤1），merge_data 在每行读取时检查 _merge_stop_event
-        #    给足够时间让线程完成当前批次、提交事务、关闭数据库连接
-        if self._merge_thread and self._merge_thread.is_alive():
-            _close_timeout = 30
-            self._merge_thread.join(timeout=_close_timeout)
-            if self._merge_thread.is_alive():
-                # 兼容旧的线程内合并路径：超时后硬退出整个进程，避免后台线程残留连接。
-                os._exit(0)
-            self._merge_thread = None
-
-        # 6. 关闭所有日志 FileHandler，释放日志文件句柄
-        for handler in logging.getLogger().handlers[:]:
-            if isinstance(handler, logging.FileHandler):
+                # 关闭时自动禁用定时任务，下次启动不会自动执行
                 try:
-                    handler.close()
-                    logging.getLogger().removeHandler(handler)
+                    config = load_config()
+                    if config and config.get("schedule", {}).get("enabled"):
+                        config["schedule"]["enabled"] = False
+                        save_config(config)
                 except Exception:
                     pass
 
-        # 7. 释放单实例文件锁，允许再次启动
-        try:
-            _lf = getattr(self, "_lock_file", None)
-            if _lf:
-                import fcntl
-                fcntl.flock(_lf.fileno(), fcntl.LOCK_UN)
-                _lf.close()
-        except Exception:
-            pass
+                # 终止手动合并子进程（开发模式）
+                #    子进程被杀后，OS 会回收其所有 TCP 连接，PostgreSQL 可立即检测
+                if self.merge_process and self.merge_process.poll() is None:
+                    try:
+                        self.merge_process.terminate()
+                        try:
+                            self.merge_process.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            self.merge_process.kill()
+                            self.merge_process.wait(timeout=5)
+                    except Exception:
+                        pass
+                    self.merge_process = None
 
-        # 8. 销毁窗口
-        self.destroy()
+                # 等待 EXE 模式下的合并工作线程安全结束
+                if self._merge_thread and self._merge_thread.is_alive():
+                    _close_timeout = 30
+                    self._merge_thread.join(timeout=_close_timeout)
+                    if self._merge_thread.is_alive():
+                        os._exit(0)
+                    self._merge_thread = None
+            finally:
+                self.after(0, self._finalize_close)
 
-        # onedir 模式下没有 bootloader 父进程，直接退出即可
-        sys.exit(0)
+        threading.Thread(target=_cleanup_worker, daemon=True).start()
 
     def _run_scheduled_merge(self):
         """定时任务触发合并"""
@@ -1915,6 +1913,7 @@ class App(ctk.CTk):
                     env=_get_worker_env(),
                 )
                 self.schedule_process = proc
+                self._schedule_launching = False
                 fd = proc.stdout.fileno()
                 buf = b""
                 while True:
@@ -1940,12 +1939,14 @@ class App(ctk.CTk):
                 else:
                     self.after(0, lambda: self._append_merge_output(f"\n❌ [定时任务] 自动合并失败，返回码: {rc}\n"))
             except Exception as e:
-                self.after(0, lambda: self._append_merge_output(f"\n❌ [定时任务] 自动合并异常: {e}\n"))
+                self.after(0, lambda err=e: self._append_merge_output(f"\n❌ [定时任务] 自动合并异常: {err}\n"))
             finally:
+                self._schedule_launching = False
                 self.schedule_process = None
                 self.merge_running = False
                 self.after(0, lambda: self._on_merge_finished(show_notification=False))
 
+        self._schedule_launching = True
         threading.Thread(target=_run, daemon=True).start()
 
     def _run_scheduled_merge_direct(self):
@@ -2094,41 +2095,39 @@ if __name__ == "__main__":
     _root = _tk.Tk()
     _root.withdraw()
 
-    # 单实例检查：使用文件锁防止重复打开
-    _lock_file = None
+    # 单实例检查：使用 Windows 互斥锁防止重复打开
+    _MUTEX_NAME = "PGworkMerge_SingleInstance"
+    _mutex_handle = None
     try:
-        import fcntl
-        _lock_dir = os.path.dirname(os.path.abspath(__file__)) if not getattr(sys, 'frozen', False) else os.path.dirname(sys.executable)
-        _lock_path = os.path.join(_lock_dir, ".app.lock")
-        _lock_file = open(_lock_path, "w")
-        fcntl.flock(_lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except (IOError, OSError):
-        from tkinter import messagebox as _mb
-        _mb.showwarning("程序已运行", "PGworkMerge 已经在运行中，不能重复打开。")
-        sys.exit(0)
-    except Exception:
-        pass  # 非 Linux 环境跳过互斥锁检查
-
-    # 检测是否从压缩包内直接运行（仅 Windows 平台）
-    if sys.platform == "win32":
-        _exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
-        _exe_dir_lower = _exe_dir.lower()
-        _temp_dir_lower = os.environ.get("TEMP", os.environ.get("TMP", "")).lower()
-        _in_archive = False
-        if _temp_dir_lower and _exe_dir_lower.startswith(_temp_dir_lower):
-            _in_archive = True
-        # 常见解压软件临时目录特征
-        for _pattern in ("rar$", "7z", "zip-", "winrar", "bandizip", "haozip"):
-            if _pattern in _exe_dir_lower:
-                _in_archive = True
-                break
-        if _in_archive:
+        import ctypes
+        _mutex_handle = ctypes.windll.kernel32.CreateMutexW(None, False, _MUTEX_NAME)
+        _last_error = ctypes.windll.kernel32.GetLastError()
+        if _last_error == 183:  # ERROR_ALREADY_EXISTS
             from tkinter import messagebox as _mb
-            _mb.showerror("运行错误",
-                "检测到程序正在压缩包内运行！\n\n"
-                "请先将整个文件夹解压到电脑上，再运行程序。\n"
-                "直接在压缩包内运行会导致配置文件丢失、无法保存等问题。")
-            sys.exit(1)
+            _mb.showwarning("程序已运行", "PGworkMerge 已经在运行中，不能重复打开。")
+            sys.exit(0)
+    except Exception:
+        pass  # 非 Windows 环境跳过互斥锁检查
+
+    # 检测是否从压缩包内直接运行（exe 在临时目录中）
+    _exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
+    _exe_dir_lower = _exe_dir.lower()
+    _temp_dir_lower = os.environ.get("TEMP", os.environ.get("TMP", "")).lower()
+    _in_archive = False
+    if _temp_dir_lower and _exe_dir_lower.startswith(_temp_dir_lower):
+        _in_archive = True
+    # 常见解压软件临时目录特征
+    for _pattern in ("rar$", "7z", "zip-", "winrar", "bandizip", "haozip"):
+        if _pattern in _exe_dir_lower:
+            _in_archive = True
+            break
+    if _in_archive:
+        from tkinter import messagebox as _mb
+        _mb.showerror("运行错误",
+            "检测到程序正在压缩包内运行！\n\n"
+            "请先将整个文件夹解压到电脑上，再运行程序。\n"
+            "直接在压缩包内运行会导致配置文件丢失、无法保存等问题。")
+        sys.exit(1)
 
     if not os.path.exists(CONFIG_PATH):
         from tkinter import messagebox as _mb
@@ -2136,7 +2135,7 @@ if __name__ == "__main__":
             f"找不到配置文件:\n{CONFIG_PATH}\n\n请确保 config.yaml 与程序在同一目录。")
         sys.exit(1)
     app = App()
-    app._lock_file = _lock_file  # 将文件锁句柄挂到 App 实例，关闭时释放
+    app._mutex_handle = _mutex_handle  # 将互斥锁句柄挂到 App 实例，关闭时释放
     app._root_window = _root  # 保存隐藏根窗口引用，关闭时一并销毁
 
     app.mainloop()

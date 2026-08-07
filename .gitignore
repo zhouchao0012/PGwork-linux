@@ -1,12 +1,7 @@
-# Python
+# Python bytecode
 __pycache__/
-*.py[cod]
+*.pyc
 *.pyo
-*.egg-info/
-*.egg
-dist/
-build/
-*.spec
 
 # Virtual environment
 venv/
@@ -14,28 +9,63 @@ venv/
 env/
 .env/
 
-# OS
-.DS_Store
-Thumbs.db
+# PyInstaller build artifacts
+_build_temp/
+build/
+dist/
+*.spec
+*.spec.backup
+*.pkg
+*.pyz
+*.toc
 
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-
-# Logs
+# Log files
 logs/
+logs3/
 *.log
 
-# Runtime
+# pytest cache
+.pytest_cache/
+
+# Lock files (runtime generated)
+.merge.lock
 .app.lock
+
+# Runtime state
 checkpoint.json
 
 # Config with real credentials (keep template)
 config.local.yaml
 config.prod.yaml
 
-# PyInstaller
-PGworkMerge*.spec
+# IDE / editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS generated
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.temp
+
+# Executables
+*.exe
+
+# Shared libraries (from dist)
+*.dll
+*.pyd
+
+# Compressed archives / binary docs
+*.zip
+*.rar
+*.7z
+*.docx
+
+# Eggs / packages
+*.egg-info/
+*.egg

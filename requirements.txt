@@ -12,6 +12,9 @@ psycopg2-binary>=2.9.0
 # yaml                         → YAML 配置文件解析
 PyYAML>=6.0
 
+# --- 测试依赖 ---
+pytest>=8.0
+
 # customtkinter                → 暗色主题桌面 GUI 框架
 customtkinter>=5.2.0
 

@@ -1,0 +1,50 @@
+incremental:
+  default_lookback_hours: 72
+  default_strategy: full_refresh
+  enabled: true
+  tables:
+    energy_report:
+      key_column: id
+      strategy: pk_watermark
+    mix_alarm:
+      lookback_hours: 72
+      strategy: time_window
+      time_column: 发生时间
+merge:
+  batch_size: 10000
+  connect_timeout: 10
+  fetch_size: 5000
+  timeout: 300
+notification:
+  enabled: false
+  on_failure: true
+  on_skip: false
+  on_success: true
+schedule:
+  enabled: false
+  interval_minutes: 60
+  start_time: '11:47'
+scheduler:
+  enabled: false
+  interval_hours: 1
+sources:
+- dbname: test_kill_src
+  host: localhost
+  name: src1
+  password: 199906
+  port: 5432
+  source_id: src1
+  user: postgres
+- dbname: test_kill_src2
+  host: localhost
+  name: src2
+  password: 199906
+  port: 5432
+  source_id: src2
+  user: postgres
+target:
+  dbname: test_target
+  host: localhost
+  password: 199906
+  port: 5432
+  user: postgres
