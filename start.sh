@@ -133,7 +133,7 @@ print('yes' if importlib.util.find_spec('customtkinter') is not None else 'no')
         echo "用法: ./start.sh [模式]"
         echo ""
         echo "模式:"
-        echo "  schedule  定时合并模式（默认，按 config.yaml 中的 cron 定时执行）"
+        echo "  schedule  定时合并模式（默认，按 config.yaml 中的 interval_minutes/start_time 定时执行）"
         echo "  cli       执行一次性合并"
         echo "  monitor   启动数据库连接监控"
         echo "  gui       启动 GUI 管理平台（需运行 ./install.sh --gui）"

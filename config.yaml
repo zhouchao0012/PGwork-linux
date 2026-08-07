@@ -1,7 +1,7 @@
 merge:
   batch_size: 15000
   connect_timeout: 10
-  fetch_size: 7500
+  fetch_size: 2500
 notification:
   dingtalk:
     enabled: false
@@ -13,55 +13,94 @@ notification:
   on_success: true
   server_chan:
     enabled: true
-    sendkey: your_sendkey_here
+    sendkey: SCT374121Te7CI51MdwukJgJYPtdZxvYGI
   wecom:
     enabled: false
     webhook_key: ''
 schedule:
   enabled: true
-  start_time: "00:00"
-  interval_minutes: 1
-
+  interval_minutes: 1440
+  start_time: "02:00"
 incremental:
-  enabled: false
+  enabled: true
   default_strategy: full_refresh
   default_lookback_hours: 72
-  tables: {}
-
+  tables:
+    energy_report:
+      key_column: id
+      strategy: pk_watermark
+    erp_api:
+      lookback_hours: 72
+      strategy: time_window
+      time_column: time
+    mix_alarm:
+      lookback_hours: 72
+      strategy: time_window
+      time_column: 发生时间
+    mix_status_record1:
+      lookback_hours: 72
+      strategy: time_window
+      time_column: 更新时间
+    process_parameters:
+      lookback_hours: 72
+      strategy: time_window
+      time_column: time
+    product_attributes:
+      lookback_hours: 72
+      strategy: time_window
+      time_column: time
+    thickness:
+      lookback_hours: 72
+      strategy: time_window
+      time_column: time
+    thickness_gauge_data:
+      lookback_hours: 72
+      strategy: time_window
+      time_column:
+        hangzhou: time
+        suzhou: 日期
+        taiguo: 日期
+        yuenan: time
 sources:
-- dbname: company_b_db
-  host: localhost
-  password: your_password_here
+- dbname: unity
+  host: 192.168.60.206
+  password: Hollysys
   port: 5432
-  source_id: company_b
+  source_id: hangzhou
   user: postgres
-- dbname: company_c_db
-  host: localhost
-  password: your_password_here
+- dbname: unity
+  host: 192.168.81.34
+  password: Hollysys
   port: 5432
-  source_id: company_c
+  source_id: jiaxing
   user: postgres
-- dbname: company_d_db
-  host: localhost
-  password: your_password_here
+- dbname: unity
+  host: 192.168.250.204
+  password: Hollysys
   port: 5432
-  source_id: company_d
+  source_id: suzhou
   user: postgres
-- dbname: company_e_db
-  host: localhost
-  password: your_password_here
+- dbname: unity
+  host: 192.168.110.234
+  password: Hollysys
   port: 5432
-  source_id: company_e
+  source_id: chuzhou
   user: postgres
-- dbname: company_a_db
-  host: localhost
-  password: your_password_here
+- dbname: unity
+  host: 192.168.177.253
+  password: HolliIIoT@1208
   port: 5432
-  source_id: company_a
+  source_id: taiguo
+  user: postgres
+- dbname: unity
+  host: 192.168.132.163
+  password: HolliIIoT@1208
+  port: 5432
+  source_id: yuenan
   user: postgres
 target:
-  dbname: merged_db
-  host: localhost
-  password: your_password_here
+  dbname: master
+  host: 192.168.11.93
+  password: Master@2026#Hlxs
   port: 5432
-  user: postgres
+  user: master_user
