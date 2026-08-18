@@ -1,5 +1,10 @@
 """Small end-to-end regression test for pk_watermark and time_window."""
 from datetime import datetime, timedelta
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 import psycopg2
 
 import merge

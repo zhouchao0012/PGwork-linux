@@ -455,7 +455,7 @@ def run_merge_test(config_path):
     
     # 运行合并程序
     python_exe = r"D:\anaconda3\2024\python.exe"
-    merge_script = os.path.join(os.path.dirname(__file__), "merge.py")
+    merge_script = os.path.join(os.path.dirname(os.path.dirname(__file__)), "merge.py")
     
     print("启动合并程序...")
     proc = subprocess.Popen(
@@ -492,7 +492,7 @@ def run_merge_with_manual_stop(config_path, stop_after_seconds=10):
     print("="*60)
     
     python_exe = r"D:\anaconda3\2024\python.exe"
-    merge_script = os.path.join(os.path.dirname(__file__), "merge.py")
+    merge_script = os.path.join(os.path.dirname(os.path.dirname(__file__)), "merge.py")
     
     print("启动合并程序...")
     proc = subprocess.Popen(

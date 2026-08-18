@@ -3,7 +3,8 @@
 验证目标表创建时正确处理 serial 列的序列
 """
 import sys
-sys.path.insert(0, "d:\\dbwork\\PGwork2.0")
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import psycopg2
 from merge import build_target_create_sql

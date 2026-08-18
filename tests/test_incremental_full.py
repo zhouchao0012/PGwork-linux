@@ -16,8 +16,8 @@ import psycopg2
 import sys
 import os
 
-# 添加项目路径
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# 添加项目根目录路径（tests/ 的上级目录）
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import merge
 
 # ─── 数据库连接配置 ───

@@ -22,8 +22,7 @@
 适用于任何 Linux 发行版，不依赖 glibc 版本。
 
 ```bash
-# 1. 克隆项目
-git clone git@github.com:zhouchao0012/PGwork-linux.git
+# 1. 进入项目
 cd PGwork-linux
 
 # 2. 一键安装核心依赖（无 GUI）
@@ -37,10 +36,8 @@ vim config.yaml
 
 如果服务器系统较新（Ubuntu 22.04+），可下载 GitHub Actions 构建好的可执行文件，无需安装 Python。
 
-1. 打开 https://github.com/zhouchao0012/PGwork-linux/actions
-2. 点击最新一次成功的 workflow
-3. 下载 Artifact：**`PGworkMerge-linux-x86_64`**（CLI版，不需要 GUI版）
-4. 上传到服务器：
+1. 打开：**`PGworkMerge-linux-x86_64`**（CLI版，不需要 GUI版）
+2. 上传到服务器：
 
 ```bash
 chmod +x PGworkMerge-linux-x86_64
@@ -63,15 +60,15 @@ chmod +x PGworkMerge-linux-x86_64
 
 ```yaml
 target:           # 合并结果存放的目标库
-  host: 192.168.11.93
-  port: 5432
-  dbname: master
-  user: master_user
-  password: Master@2026#Hlxs
+  host: 
+  port: 
+  dbname: 
+  user: 
+  password: 
 
 sources:          # 6 个源库
   - source_id: hangzhou    # 杭州
-    host: 192.168.60.206
+    host: 
     ...
   - source_id: jiaxing     # 嘉兴
     ...
@@ -159,13 +156,13 @@ bash start.sh monitor   # 实时监控所有数据库连接
 source venv/bin/activate  # 源码运行需先激活虚拟环境
 
 # 检查表结构差异
-python check_table_structure.py
+python tests/check_table_structure.py
 
 # 修复目标表 serial 列默认值
-python fix_target_table_serial.py
+python tests/fix_target_table_serial.py
 
 # 清理残留数据库连接
-python cleanup_locks.py
+python tests/cleanup_locks.py
 
 # 运行测试套件
 bash start.sh test
@@ -249,7 +246,7 @@ notification:
 │     ├── 源库 SELECT → spool 临时文件             │
 │     ├── COPY 写入目标库 stage 表                 │
 │     ├── 校验行数 → 失败则丢弃 stage               │
-│     ├── 校验通过 → DROP 旧表 → RENAME stage      │
+│     ├── 校验通过 → Delete + insert 目标表     │
 │     └── 记录进度到 checkpoint.json               │
 │  5. VACUUM ANALYZE 回收空间                      │
 │  6. 释放锁，推送通知                             │
@@ -272,5 +269,5 @@ notification:
 | 合并卡住 | `bash start.sh check` 检查残留锁 |
 | 定时不执行 | 确认 `schedule.enabled: true`；查看 `logs/` 日志 |
 | 增量数据不对 | 确认表中存在 `time_column` 指定的列；检查列名中英文是否匹配 |
-| serial 列异常 | 运行 `python fix_target_table_serial.py` |
+| serial 列异常 | 运行 `python tests/fix_target_table_serial.py` |
 | 通知收不到 | 检查 Server酱 sendkey 是否有效 |

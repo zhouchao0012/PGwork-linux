@@ -2,12 +2,12 @@
 import sys
 import os
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import merge
 
 # 加载测试配置
-config = merge.load_config('config_test.yaml')
+config = merge.load_config(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config_test.yaml'))
 print("配置加载成功")
 print(f"源库: {[s['source_id'] for s in config['sources']]}")
 print(f"目标库: {config['target']['dbname']}")
