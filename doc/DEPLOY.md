@@ -231,7 +231,6 @@ notification:
     sendkey: SCT374121Te7CI51MdwukJgJYPtdZxvYGI
 ```
 
-每次合并完成后会推送微信消息，包含合并的表数、行数、耗时等。
 
 ---
 
@@ -241,7 +240,7 @@ notification:
 ┌──────────────────────────────────────────────┐
 │  1. 检查配置文件、数据库连接                     │
 │  2. 获取数据库级 advisory lock（防并发）          │
-│  3. 自动探测所有源库共有的表                      │
+│  3. 自动探测至少 2 个源库共有的同名表             │
 │  4. 逐表逐源执行合并：                           │
 │     ├── 源库 SELECT → spool 临时文件             │
 │     ├── COPY 写入目标库 stage 表                 │
@@ -256,7 +255,6 @@ notification:
 特性：
 - **源库只读**：所有源库连接使用 `BEGIN READ ONLY`，绝不修改源库数据
 - **Stage 隔离**：写入失败不影响已有数据，原子性 swap
-- **断点续传**：中断后从 `checkpoint.json` 恢复，不重复已合并的数据
 - **幂等合并**：按 source_id 覆盖写入，重复执行安全
 
 ---
@@ -270,4 +268,4 @@ notification:
 | 定时不执行 | 确认 `schedule.enabled: true`；查看 `logs/` 日志 |
 | 增量数据不对 | 确认表中存在 `time_column` 指定的列；检查列名中英文是否匹配 |
 | serial 列异常 | 运行 `python tests/fix_target_table_serial.py` |
-| 通知收不到 | 检查 Server酱 sendkey 是否有效 |
+| 通知收不到 | 检查 sendkey 是否有效 |
